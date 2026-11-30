@@ -14,6 +14,8 @@ function New-CIPPBaseline {
         catalog can show Imported/UpdateAvailable and re-imports dedupe; when omitted,
         an existing row's markers carry forward so an editor re-save of an imported
         baseline keeps its provenance.
+        Managed (Id, Version, Kind, RequestId) marks a baseline CyberDrain maintains and
+        carries forward the same way.
     .OUTPUTS
         @{ GUID = <baseline id>; DeltaCount = <delta rows written> }
     .FUNCTIONALITY
@@ -26,7 +28,8 @@ function New-CIPPBaseline {
         $Source,
         $SHA,
         $SourcePath,
-        [bool]$LocalChanges
+        [bool]$LocalChanges,
+        $Managed
     )
 
     if (-not $Baseline.templateName) {
@@ -45,9 +48,13 @@ function New-CIPPBaseline {
     # Baseline-level record: metadata + ordered stage definitions (standards live on the deltas).
     $StageDefinitions = @($Baseline.stages | ForEach-Object {
             [PSCustomObject]@{
-                name       = $_.name
-                logic      = $_.logic ?? 'and'
-                conditions = @($_.conditions | Where-Object { $_.type })
+                name            = $_.name
+                logic           = $_.logic ?? 'and'
+                conditions      = @(@($_.conditions).Where({ $_.type }))
+                conditionGroups = @(foreach ($Group in @($_.conditionGroups)) {
+                        $GroupConditions = @(@($Group.conditions).Where({ $_.type }))
+                        if ($GroupConditions.Count -gt 0) { [PSCustomObject]@{ logic = $Group.logic ?? 'and'; conditions = $GroupConditions } }
+                    })
             }
         })
     $RolloutTable = Get-CippTable -tablename 'BaselineRollouts'
@@ -94,6 +101,13 @@ function New-CIPPBaseline {
     if ($null -ne $LocalChangesValue) {
         $RolloutEntity.LocalChanges = [bool]$LocalChangesValue
     }
+    $ManagedId = "$($Managed.Id ?? $ExistingRollout.ManagedId)"
+    if ($ManagedId) {
+        $RolloutEntity.ManagedId = $ManagedId
+        $RolloutEntity.ManagedVersion = "$($Managed.Version ?? $ExistingRollout.ManagedVersion)"
+        $RolloutEntity.ManagedKind = "$($Managed.Kind ?? $ExistingRollout.ManagedKind)"
+        $RolloutEntity.ManagedRequestId = "$($Managed.RequestId ?? $ExistingRollout.ManagedRequestId)"
+    }
     Add-CIPPAzDataTableEntity @RolloutTable -Entity $RolloutEntity
 
     # Explode into delta rows: RK <scopeSegment>-<standardName>-s<stage>-<templateId>.
@@ -108,7 +122,8 @@ function New-CIPPBaseline {
     }
 
     $Groups = @()
-    try { $Groups = @(Get-TenantGroups) } catch { Write-Information "New-CIPPBaseline: tenant group lookup failed: $($_.Exception.Message)" }
+    $GroupsLoaded = $true
+    try { $Groups = @(Get-TenantGroups) } catch { $GroupsLoaded = $false; Write-Information "New-CIPPBaseline: tenant group lookup failed: $($_.Exception.Message)" }
     $Scopes = foreach ($Assignment in @($Baseline.assignedTenants)) {
         if ($null -eq $Assignment) { continue }
         # Selector option objects carry the key in .value; raw strings are the key itself.
@@ -117,8 +132,8 @@ function New-CIPPBaseline {
         if ($Value -eq 'AllTenants') {
             @{ scope = 'allTenants'; scopeId = 'AllTenants'; scopeName = 'AllTenants'; segment = 'allTenants' }
         } else {
-            # Group selections send the group ID; older saves round-tripped names. Accept both.
-            $Group = $Groups | Where-Object { $_.Id -eq $Value -or $_.Name -eq $Value } | Select-Object -First 1
+            # Group selections send the group ID; older saves round-tripped names. Accept both. The export placeholder is never a group.
+            $Group = if ($Value -ne 'Exported Template') { $Groups | Where-Object { $_.Id -eq $Value -or $_.Name -eq $Value } | Select-Object -First 1 }
             if ($Group) {
                 @{ scope = 'group'; scopeId = "$($Group.Id)"; scopeName = "$($Group.Name)"; segment = "group_$($Group.Id)" }
             } else {
@@ -175,12 +190,38 @@ function New-CIPPBaseline {
     # Package members resolve as '<Member>#p<package suffix>-<template>' (Expand-CIPPBaselineTemplatePackage).
     $PackagePrefixes = @($Instances | ForEach-Object { if ($_ -match '#(.+)$') { "#p$($Matches[1])-" } else { '#ppkg-' } })
     $ResolvedTable = Get-CippTable -tablename 'BaselineAlignment'
-    $Orphans = @(Get-CIPPAzDataTableEntity @ResolvedTable -Filter "TemplateId eq '$SafeGuid'" | Where-Object {
-            $Name = "$($_.StandardName)"
-            $Instances -notcontains $Name -and -not ($PackagePrefixes | Where-Object { $Name.Contains($_) })
-        })
-    if ($Orphans) {
-        Remove-CIPPAzDataTableEntity -Force @ResolvedTable -Entity $Orphans
+    $ResolvedRows = @(Get-CIPPAzDataTableEntity @ResolvedTable -Filter "TemplateId eq '$SafeGuid'")
+    $Orphans = [System.Collections.Generic.List[object]]::new()
+    foreach ($Row in $ResolvedRows) {
+        $Name = "$($Row.StandardName)"
+        if ($Instances -notcontains $Name -and -not ($PackagePrefixes | Where-Object { $Name.Contains($_) })) { $Orphans.Add($Row) }
+    }
+
+    # The same goes for tenants taken off this baseline (unassigned, excluded, or their group
+    # removed): their rows go, unless another baseline or an override still resolves the standard.
+    if ($GroupsLoaded) {
+        $ExpandDomains = {
+            param($Values)
+            foreach ($Value in $Values) {
+                $Group = $Groups | Where-Object { $_.Id -eq $Value } | Select-Object -First 1
+                if ($Group) { $Group.Members.defaultDomainName } else { $TenantLookup["$Value"].defaultDomainName ?? $Value }
+            }
+        }
+        $AllTenantsAssigned = @(@($Scopes).Where({ $_.scope -eq 'allTenants' })).Count -gt 0
+        $AssignedDomains = @(& $ExpandDomains @($Scopes | Where-Object { $_.scope -ne 'allTenants' } | ForEach-Object { $_.scopeId }))
+        $ExcludedDomains = @(& $ExpandDomains $ExcludedValues)
+        $Unassigned = @($ResolvedRows.Where({
+                $Orphans -notcontains $_ -and ($ExcludedDomains -contains $_.PartitionKey -or -not ($AllTenantsAssigned -or $AssignedDomains -contains $_.PartitionKey))
+            }))
+        if ($Unassigned.Count -gt 0) {
+            $StillResolved = @(Get-CIPPBaselineWorkItems -TenantFilter @($Unassigned.PartitionKey | Select-Object -Unique) | ForEach-Object { '{0}|{1}' -f $_.TenantFilter, $_.Standard })
+            foreach ($Row in $Unassigned) {
+                if ($StillResolved -notcontains ('{0}|{1}' -f $Row.PartitionKey, $Row.StandardName)) { $Orphans.Add($Row) }
+            }
+        }
+    }
+    if ($Orphans.Count -gt 0) {
+        Remove-CIPPAzDataTableEntity -Force @ResolvedTable -Entity @($Orphans)
     }
 
     # Tenant progress is stored as a stage number. When stages were removed, reordered or inserted, keep each

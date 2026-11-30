@@ -227,8 +227,10 @@ function Get-GraphRequestList {
     try {
         if ($QueueId) {
             $Table = Get-CIPPTable -TableName $TableName
-            $Filter = "QueueId eq '{0}'" -f $QueueId
+            $Filter = "QueueId eq '{0}'" -f (ConvertTo-CIPPODataFilterValue -Value $QueueId)
             $Rows = Get-CIPPAzDataTableEntity @Table -Filter $Filter
+            # A queue's rows span every tenant in the run; serve only the caller's
+            $AllowedTenantNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@((Get-Tenants -IncludeErrors).defaultDomainName), [StringComparer]::OrdinalIgnoreCase)
             $Type = 'Queue'
             Write-Information "Cached: $(($Rows | Measure-Object).Count) rows (Type: $($Type))"
             $QueueReference = '{0}-{1}' -f $TenantFilter, $PartitionKey
@@ -429,7 +431,7 @@ function Get-GraphRequestList {
 
                         try {
                             $DefaultDomainName = $_.defaultDomainName
-                            Write-Host "Default domain name is $DefaultDomainName"
+                            Write-Information "Default domain name is $DefaultDomainName"
                             Get-GraphRequestList @GraphRequestParams | Select-Object *, @{l = 'Tenant'; e = { $_.defaultDomainName } }, @{l = 'CippStatus'; e = { 'Good' } }
                         } catch {
                             [PSCustomObject]@{
@@ -517,6 +519,8 @@ function Get-GraphRequestList {
                                     if ($null -eq $ResultProperties['Tenant']) { $ResultProperties.Add([psnoteproperty]::new('Tenant', $TenantFilter)) }
                                     if ($null -eq $ResultProperties['CippStatus']) { $ResultProperties.Add([psnoteproperty]::new('CippStatus', 'Good')) }
                                     $Result
+                                } elseif ($Result -is [string] -or $Result -is [System.ValueType]) {
+                                    [PSCustomObject]@{ value = $Result.PSObject.BaseObject; Tenant = $TenantFilter; CippStatus = 'Good' }
                                 } else {
                                     $Result | Select-Object *, @{n = 'Tenant'; e = { $TenantFilter } }, @{n = 'CippStatus'; e = { 'Good' } }
                                 }

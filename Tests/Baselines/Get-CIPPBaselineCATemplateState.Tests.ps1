@@ -6,7 +6,10 @@ BeforeAll {
 
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/ConvertTo-CIPPODataFilterValue.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Get-CIPPTextReplacement.ps1')
+    function Get-CIPPTenantGroupVariables { param($CustomerId) @{} }
     . (Join-Path $RepoRoot 'Modules/CIPPBaselines/Public/PrepareHooks/Get-CIPPBaselineCATemplateState.ps1')
+    . (Join-Path $RepoRoot 'Modules/CIPPBaselines/Public/Helpers/Get-CIPPBaselineCacheRows.ps1')
+    function Get-CIPPBaselineCommand { param($Name) }
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Functions/Format-CIPPNamedLocationRange.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneCompareExclusions.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Compare-CIPPIntuneObject.ps1')
@@ -20,22 +23,27 @@ BeforeAll {
     function Get-CIPPTable { param($tablename) @{ TableName = $tablename } }
     function Get-CIPPAzDataTableEntity {
         param($TableName, $Filter)
+        if ($TableName -eq 'templates' -and $Filter -match 'GSASecurityProfileTemplate') { return $script:ProfileTemplateRows }
         if ($TableName -eq 'templates') { return [pscustomobject]@{ RowKey = 'tpl-1'; GUID = 'tpl-1'; JSON = $script:TemplateJSON } }
         if ($Filter -match "PartitionKey eq 'AllTenants'") { return $script:VariableRows }
         @()
     }
     function Get-CIPPDbItem { param($TenantFilter, $Type, [switch]$CountsOnly) }
     function New-CIPPDbRequest {
-        param($TenantFilter, $Type, $Fields)
+        param($TenantFilter, $Type, $Fields, [string[]]$Id)
+        $script:DbReads.Add(@{ Type = $Type; Id = $Id })
         switch ($Type) {
             'NamedLocations' { $script:TenantLocations ?? [pscustomobject]@{ id = $script:SiteAId; displayName = 'Site A' } }
-            'Users' { [pscustomobject]@{ id = $script:UserId; displayName = 'Break Glass' } }
-            'Groups' { $script:CachedGroups }
+            'Users' { @($script:CachedUsers).Where({ $null -eq $Id -or $_.id -in $Id }) }
+            'Groups' { @($script:CachedGroups).Where({ $null -eq $Id -or $_.id -in $Id }) }
             'ConditionalAccessPolicies' { $script:LivePolicy | ConvertTo-Json -Depth 20 | ConvertFrom-Json }
+            'NetworkAccessFiltering' { $script:FilteringRows }
         }
     }
 
     $script:CachedGroups = @()
+    $script:CachedUsers = @([pscustomobject]@{ id = $script:UserId; displayName = 'Break Glass' })
+    $script:DbReads = [System.Collections.Generic.List[object]]::new()
     $script:GraphLookups = [System.Collections.Generic.List[object]]::new()
     $script:LiveDirectory = @()
     function New-GraphPOSTRequest {
@@ -191,6 +199,30 @@ Describe 'Get-CIPPBaselineCATemplateState' {
             $script:GraphLookups.Count | Should -Be 0
         }
 
+        It 'reads only the referenced directory rows, and the whole Users cache only when the template names users' {
+            $script:CachedGroups = @([pscustomobject]@{ id = $script:GroupA; displayName = 'Exclude A' }, [pscustomobject]@{ id = $script:GroupB; displayName = 'Exclude B' })
+            $script:LivePolicy = [pscustomobject]@{
+                displayName = 'Variable test policy'
+                state       = 'disabled'
+                conditions  = [pscustomobject]@{ users = [pscustomobject]@{ includeUsers = @('All'); excludeUsers = @($script:UserId); excludeGroups = @($script:GroupA.ToUpper()) } }
+            }
+            $script:TemplateJSON = '{"displayName":"Variable test policy","state":"disabled","conditions":{"users":{"includeUsers":["All"],"excludeGroups":["Exclude A"]}}}'
+            $script:DbReads.Clear()
+            $State = Get-CIPPBaselineCATemplateState -Item @{ Variables = @{ caTemplate = 'tpl-1'; state = 'donotchange' } } -TenantFilter 'customer.example.com'
+
+            @($State.Current.conditions.users.excludeGroups) | Should -Be @('Exclude A')
+            @($State.Current.conditions.users.excludeUsers) | Should -Be @('Break Glass')
+            $Directory = @($script:DbReads.Where({ $_.Type -in 'Users', 'Groups' }))
+            $Directory.Where({ $null -eq $_.Id }).Count | Should -Be 0
+            @($Directory.Where({ $_.Type -eq 'Users' })[0].Id) | Should -Be @($script:UserId, $script:GroupA)
+            @($Directory.Where({ $_.Type -eq 'Groups' })[0].Id) | Should -Be @($script:GroupA)
+
+            $script:TemplateJSON = '{"displayName":"Variable test policy","state":"disabled","conditions":{"users":{"includeUsers":["All"],"excludeUsers":["Break Glass"],"excludeGroups":["Exclude A"]}}}'
+            $script:DbReads.Clear()
+            $null = Get-CIPPBaselineCATemplateState -Item @{ Variables = @{ caTemplate = 'tpl-1'; state = 'donotchange' } } -TenantFilter 'customer.example.com'
+            $script:DbReads.Where({ $_.Type -eq 'Users' -and $null -eq $_.Id }).Count | Should -Be 1
+        }
+
         It 'ignores Vacation Exclusion groups in a template captured from a policy that had them' {
             $script:CachedGroups = @(
                 [pscustomobject]@{ id = $script:GroupA; displayName = 'Exclude A' }
@@ -227,19 +259,22 @@ Describe 'Get-CIPPBaselineCATemplateState' {
             }
             $script:Countries = [pscustomobject]@{ '@odata.type' = '#microsoft.graph.countryNamedLocation'; id = 'loc-countries'; displayName = 'Allowed Countries'; countriesAndRegions = @('BE', 'NL'); includeUnknownCountriesAndRegions = $false; countryLookupMethod = 'clientIpAddress' }
             function Set-Variables($OfficeIps = '["203.0.113.0/24","198.51.100.10/32"]', $ClientAllow = '[]') {
+                $script:CIPPVariableMemo = $null
                 $script:VariableRows = @(
                     [pscustomobject]@{ RowKey = 'officeips'; Value = $OfficeIps; VariableType = 'list' }
                     [pscustomobject]@{ RowKey = 'allowedcountries'; Value = '["NL","BE"]'; VariableType = 'list' }
                     [pscustomobject]@{ RowKey = 'clientallowlocations'; Value = $ClientAllow; VariableType = 'list' }
                 )
             }
-            function Get-LocationDrift([string[]]$BoundIds) {
+            function Get-LocationDrift([string[]]$BoundIds, [switch]$CreateOnly) {
                 $script:LivePolicy = [pscustomobject]@{
                     displayName = 'Location test policy'
                     state       = 'disabled'
                     conditions  = [pscustomobject]@{ users = [pscustomobject]@{ includeUsers = @('All') }; locations = [pscustomobject]@{ includeLocations = @('All'); excludeLocations = $BoundIds } }
                 }
-                $State = Get-CIPPBaselineCATemplateState -Item @{ Variables = @{ caTemplate = 'tpl-1'; state = 'donotchange' } } -TenantFilter 'customer.example.com'
+                $Variables = @{ caTemplate = 'tpl-1'; state = 'donotchange' }
+                if ($CreateOnly) { $Variables.namedLocationsCreateOnly = $true }
+                $State = Get-CIPPBaselineCATemplateState -Item @{ Variables = $Variables } -TenantFilter 'customer.example.com'
                 [pscustomobject]@{
                     State       = $State
                     Differences = @(Compare-CIPPIntuneObject -ReferenceObject $State.Expected -DifferenceObject $State.Current | Where-Object { $_ })
@@ -290,9 +325,114 @@ Describe 'Get-CIPPBaselineCATemplateState' {
             $Result.Differences | Should -BeNullOrEmpty
         }
 
+        It 'with create-only, ignores changed contents of an existing location' {
+            $script:TenantLocations = @((New-IpLocation 'loc-office' 'Office IPs' '10.0.0.0/8'), $script:Countries)
+            (Get-LocationDrift 'loc-office', 'loc-countries').Differences | Should -Not -BeNullOrEmpty
+            $Result = Get-LocationDrift 'loc-office', 'loc-countries' -CreateOnly
+            $Result.State.Expected.namedLocations.'Office IPs' | Should -Be 'Present'
+            $Result.Differences | Should -BeNullOrEmpty
+        }
+
+        It 'with create-only, still drifts when a defined location is missing from the tenant' {
+            $script:TenantLocations = @($script:Countries)
+            (Get-LocationDrift 'loc-countries' -CreateOnly).Differences | Should -Not -BeNullOrEmpty
+        }
+
+        It 'with create-only, still drifts when the policy is not linked to the location' {
+            $script:TenantLocations = @((New-IpLocation 'loc-office' 'Office IPs' '10.0.0.0/8'), $script:Countries)
+            @((Get-LocationDrift 'loc-countries' -CreateOnly).Differences.Property) | Should -Contain 'conditions.locations.excludeLocations'
+        }
+
         It 'drops an empty list variable from the references' {
             $Result = Get-LocationDrift 'loc-office', 'loc-countries'
             @($Result.State.Expected.conditions.locations.excludeLocations) | Should -Be @('Office IPs', 'Allowed Countries')
         }
+    }
+}
+
+Describe 'Get-CIPPBaselineCATemplateState license' {
+    It 'requires Entra ID P2 when the template uses risk conditions' {
+        $script:TemplateJSON = '{"displayName":"Variable test policy","state":"disabled","conditions":{"userRiskLevels":["high"],"users":{"includeUsers":["All"]}}}'
+        $State = Get-CIPPBaselineCATemplateState -Item @{ Variables = @{ caTemplate = 'tpl-1'; state = 'donotchange' } } -TenantFilter 'customer.example.com'
+        @($State.RequiredCapabilities).Count | Should -Be 1
+        @($State.RequiredCapabilities)[0] | Should -Be @('AAD_PREMIUM_P2')
+    }
+
+    It 'requires nothing extra without risk conditions' {
+        (Get-State '"Break Glass"' '"Site A"').RequiredCapabilities | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-CIPPBaselineCATemplateState Global Secure Access security profile' {
+    BeforeAll {
+        $script:SavedPolicy = $script:LivePolicy
+        $script:ProfileId = '50000000-0000-0000-0000-000000000005'
+        $script:FilteringRows = @([pscustomobject]@{ kind = 'profile'; id = $script:ProfileId; name = 'Staff' })
+        $script:ProfileTemplateRows = @([pscustomobject]@{ RowKey = 'gsa-tpl'; JSON = '{"name":"Staff","priority":1000}' })
+        function New-GraphGetRequest { param($uri, $tenantid, $AsApp) }
+        function Get-GsaState([string]$TemplateProfile, [string]$Conditions = '"users":{"includeUsers":["None"]}', [string]$Enabled = 'true') {
+            $script:LivePolicy = [pscustomobject]@{
+                id              = 'live-id'
+                displayName     = 'Variable test policy'
+                state           = 'disabled'
+                conditions      = [pscustomobject]@{ users = [pscustomobject]@{ includeUsers = @('None') } }
+                sessionControls = [pscustomobject]@{
+                    globalSecureAccessFilteringProfile = [pscustomobject]@{ profileId = $script:ProfileId; isEnabled = $true }
+                    networkAccessSecurity              = [pscustomobject]@{ policyId = $script:ProfileId; isEnabled = $true }
+                }
+            }
+            $script:TemplateJSON = '{{"displayName":"Variable test policy","state":"disabled","conditions":{{{1}}},"sessionControls":{{"globalSecureAccessFilteringProfile":{{"profileId":{0},"isEnabled":{2}}}}}}}' -f $TemplateProfile, $Conditions, $Enabled
+            Get-CIPPBaselineCATemplateState -Item @{ Variables = @{ caTemplate = 'tpl-1'; state = 'donotchange' } } -TenantFilter 'customer.example.com'
+        }
+    }
+    AfterAll { $script:LivePolicy = $script:SavedPolicy }
+
+    BeforeEach {
+        $script:FilteringRows = @([pscustomobject]@{ kind = 'profile'; id = $script:ProfileId; name = 'Staff' }, [pscustomobject]@{ kind = 'policy'; id = 'pol'; name = 'Block' })
+        Mock New-GraphGetRequest {}
+    }
+
+    It 'grades by name: the live profile id becomes the name the filtering cache holds for it' {
+        $State = Get-GsaState '"Staff"'
+        $State.Expected.sessionControls.globalSecureAccessFilteringProfile.profileId | Should -Be 'Staff'
+        $State.Current.sessionControls.globalSecureAccessFilteringProfile.profileId | Should -Be 'Staff'
+        Compare-CIPPIntuneObject -ReferenceObject $State.Expected -DifferenceObject $State.Current -CompareType 'ca' | Should -BeNullOrEmpty
+    }
+
+    It 'drops the networkAccessSecurity mirror on both sides' {
+        $State = Get-GsaState '"Staff"'
+        $State.Current.sessionControls.PSObject.Properties.Name | Should -Not -Contain 'networkAccessSecurity'
+        $State.Expected.sessionControls.PSObject.Properties.Name | Should -Not -Contain 'networkAccessSecurity'
+    }
+
+    It 'grades a security profile template link by the linked template''s current name' {
+        $State = Get-GsaState '{"label":"Old name","value":"gsa-tpl"}'
+        $State.Expected.sessionControls.globalSecureAccessFilteringProfile.profileId | Should -Be 'Staff'
+    }
+
+    It 'collects the filtering cache once when it was never collected, without a live read of its own' {
+        $script:FilteringRows = @()
+        function Set-CIPPDBCacheNetworkAccessFiltering { param($TenantFilter) $script:FilteringRows = @([pscustomobject]@{ kind = 'profile'; id = $script:ProfileId; name = 'Staff' }) }
+        Mock Get-CIPPBaselineCommand { 'Set-CIPPDBCacheNetworkAccessFiltering' } -ParameterFilter { $Name -eq 'Set-CIPPDBCacheNetworkAccessFiltering' }
+        $State = Get-GsaState '"Staff"'
+        $State.Current.sessionControls.globalSecureAccessFilteringProfile.profileId | Should -Be 'Staff'
+        Should -Invoke New-GraphGetRequest -Times 0
+    }
+
+    It 'keeps the id, and so drifts, when the filtering cache does not hold the live profile' {
+        $script:FilteringRows = @([pscustomobject]@{ kind = 'profile'; id = 'someone-else'; name = 'Guests' })
+        (Get-GsaState '"Staff"').Current.sessionControls.globalSecureAccessFilteringProfile.profileId | Should -Be $script:ProfileId
+    }
+
+    It 'requires Internet Access when the template enables a security profile, and P2 as well with risk conditions' {
+        @((Get-GsaState '"Staff"').RequiredCapabilities)[0] | Should -Be @('Entra_Premium_Internet_Access')
+        $Both = @((Get-GsaState '"Staff"' '"users":{"includeUsers":["None"]},"userRiskLevels":["high"]').RequiredCapabilities)
+        $Both.Count | Should -Be 2
+        $Both[0] | Should -Be @('AAD_PREMIUM_P2')
+        $Both[1] | Should -Be @('Entra_Premium_Internet_Access')
+    }
+
+    It 'requires nothing for a disabled security profile control' {
+        (Get-GsaState '"Staff"' -Enabled 'false').RequiredCapabilities | Should -BeNullOrEmpty
     }
 }

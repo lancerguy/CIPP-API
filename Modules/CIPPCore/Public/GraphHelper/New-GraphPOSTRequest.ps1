@@ -20,8 +20,15 @@ function New-GraphPOSTRequest {
         $maxRetries = 3,
         $ScheduleRetry = $false,
         [switch]$UseCertificate,
-        $headers
+        $headers,
+        # Intune multi-admin approval: the reason shown to the approver, and Set-CIPPAssignedPolicy
+        # parameters to apply once the write completes. Only used when Intune demands approval.
+        $ApprovalJustification,
+        $ApprovalAssignParams
     )
+
+    Assert-CIPPMicrosoftHost -Uri $uri
+    if ($scope -like '*.sharepoint*') { Assert-CIPPSharePointHost -Uri $uri -Scope $scope }
 
     if ($NoAuthCheck -or (Get-AuthorisedRequest -Uri $uri -TenantID $tenantid)) {
         if ($Headers) {
@@ -147,6 +154,13 @@ function New-GraphPOSTRequest {
             }
         }
 
+        # Intune multi-admin approval refuses a protected write that carries no justification, and raises
+        # nothing. Raise the request app-only - one raised with the GDAP token has no requestor and can
+        # never be completed. Tenants without approval never see this error.
+        if (-not $RequestSuccessful -and "$Message $RawErrorBody" -match 'x-msft-approval-justification\S{0,6} is required' -and -not $AddedHeaders.'x-msft-approval-justification') {
+            return New-CIPPIntuneApprovalRequest -TenantFilter $tenantid -Uri $uri -Type $type -Body $body -Justification $ApprovalJustification -AssignParams $ApprovalAssignParams
+        }
+
         if ($RequestSuccessful -eq $false) {
             if ($RawErrorBody) {
                 $GraphException = [System.Exception]::new($Message)
@@ -162,6 +176,6 @@ function New-GraphPOSTRequest {
             return $ReturnedData
         }
     } else {
-        Write-Error (Get-AuthorisedRequestError -TenantID $tenantid -Context 'Graph request')
+        throw (Get-AuthorisedRequestError -TenantID $tenantid -Context 'Graph request')
     }
 }

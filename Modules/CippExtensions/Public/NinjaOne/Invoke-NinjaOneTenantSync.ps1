@@ -96,7 +96,7 @@ function Invoke-NinjaOneTenantSync {
 
         if (($Configuration.IncludeLAPS -and -not $MappedFields.LAPSPassword) -or ($Configuration.IncludeBitLocker -and -not $MappedFields.BitLockerRecoveryKeys)) {
             $Token = Get-NinjaOneToken -configuration $Configuration -WebSession $NinjaSession
-            Initialize-NinjaOneCredentialField -Configuration $Configuration -Token $Token -MappedFields $MappedFields -WebSession $NinjaSession
+            Initialize-NinjaOneCredentialField -Token $Token -MappedFields $MappedFields -WebSession $NinjaSession
         }
 
         # Per-tenant opt-out of password data; the global switches still gate the feature.
@@ -487,6 +487,21 @@ function Invoke-NinjaOneTenantSync {
 
         Write-Verbose "$(Get-Date) - Parsing Conditional Access Polcies"
 
+        # CA classes a user as guest/external by userType + #EXT# UPN. The legacy 'GuestsOrExternalUsers'
+        # token in includeUsers/excludeUsers means every category, the guest blocks list categories.
+        # ponytail: an enumerated externalTenants list is treated as all tenants (documentation sync, not
+        # worth a tenant lookup per run); Get-CIPPExternalDomainTenant resolves it if that ever matters
+        $GuestUsers = @(foreach ($User in $Users) {
+                $IsExt = [string]$User.userPrincipalName -like '*#EXT#*'
+                $Category = if ($User.userType -eq 'Guest') { if ($IsExt) { 'b2bCollaborationGuest' } else { 'internalGuest' } } elseif ($IsExt) { 'b2bCollaborationMember' }
+                if ($Category) { [pscustomobject]@{ id = $User.id; Category = $Category } }
+            })
+        $GuestIdsFor = {
+            param($UserRefs, $GuestBlock)
+            $Types = if ($UserRefs -contains 'GuestsOrExternalUsers') { 'internalGuest', 'b2bCollaborationGuest', 'b2bCollaborationMember' } else { @(([string]$GuestBlock.guestOrExternalUserTypes -split ',').Trim()) }
+            foreach ($Guest in $GuestUsers) { if ($Types -contains $Guest.Category) { $Guest.id } }
+        }
+
         $ConditionalAccessMembers = foreach ($CAPolicy in $AllConditionalAccessPolicies) {
             #Setup User Array
             [System.Collections.Generic.List[PSCustomObject]]$CAMembers = @()
@@ -496,8 +511,9 @@ function Invoke-NinjaOneTenantSync {
                 $Users | ForEach-Object { $null = $CAMembers.add($_.id) }
             } else {
                 # Add any specific all users to the array
-                $CAPolicy.conditions.users.includeUsers | ForEach-Object { $null = $CAMembers.add($_) }
+                $CAPolicy.conditions.users.includeUsers | Where-Object { $_ -ne 'GuestsOrExternalUsers' } | ForEach-Object { $null = $CAMembers.add($_) }
             }
+            foreach ($GuestId in (& $GuestIdsFor $CAPolicy.conditions.users.includeUsers $CAPolicy.conditions.users.includeGuestsOrExternalUsers)) { $null = $CAMembers.add($GuestId) }
 
             # Now all members of groups
             foreach ($CAIGroup in $CAPolicy.conditions.users.includeGroups) {
@@ -523,6 +539,7 @@ function Invoke-NinjaOneTenantSync {
             if ($CAMembers) {
                 # Now remove excluded users
                 $CAPolicy.conditions.users.excludeUsers | ForEach-Object { $null = $CAMembers.remove($_) }
+                foreach ($GuestId in (& $GuestIdsFor $CAPolicy.conditions.users.excludeUsers $CAPolicy.conditions.users.excludeGuestsOrExternalUsers)) { $null = $CAMembers.remove($GuestId) }
 
                 # Excluded Groups
                 foreach ($CAEGroup in $CAPolicy.conditions.users.excludeGroups) {
@@ -1514,9 +1531,7 @@ function Invoke-NinjaOneTenantSync {
         ### License Document Details
         if ($Configuration.LicenseDocumentsEnabled -eq $True) {
 
-            # String_Id -> display name, last row wins like convert-skuname's Where-Object | Select-Object -Last 1
-            $SkuDisplayNames = @{}
-            foreach ($Row in [System.IO.File]::ReadAllText((Join-Path $env:CIPPRootPath 'Config\ConversionTable.csv')) | ConvertFrom-Csv) { $SkuDisplayNames[$Row.String_Id] = $Row.Product_Display_Name }
+            $PlanNames = (Get-CIPPConversionTable).PlanNameByPlanId
             $UsersBySku = [CIPP.CippIndex]::Build($Users, @(foreach ($User in $Users) { , ($($User.assignedLicenses.skuId) ?? $null) }))
             $LicenseMapTable = Get-CippTable -tablename 'NinjaOneLicenseMap'
             $LicenseMapBySku = @{}
@@ -1569,7 +1584,7 @@ function Invoke-NinjaOneTenantSync {
                 $SubscriptionCardHTML = Get-NinjaOneCard -Title 'Subscriptions' -Body $SubscriptionsHTML -Icon 'fas fa-file-invoice'
 
 
-                $LicenseItemsTable = $License.servicePlans | Select-Object @{n = 'Plan Name'; e = { $Name = if ($_.servicePlanName) { $SkuDisplayNames[$_.servicePlanName] }; if ($Name) { $Name } else { $_.servicePlanName, $null } } }, @{n = 'Applies To'; e = { $_.appliesTo } }, @{n = 'Provisioning Status'; e = { $_.provisioningStatus } }
+                $LicenseItemsTable = $License.servicePlans | Select-Object @{n = 'Plan Name'; e = { $PlanNames[[string]$_.servicePlanId] ?? $_.servicePlanName } }, @{n = 'Applies To'; e = { $_.appliesTo } }, @{n = 'Provisioning Status'; e = { $_.provisioningStatus } }
                 $LicenseItemsHTML = $LicenseItemsTable | ConvertTo-Html -As Table -Fragment
                 $LicenseItemsHTML = ([System.Web.HttpUtility]::HtmlDecode($LicenseItemsHTML) -replace '<th>', '<th style="white-space: nowrap;">') -replace '<td>', '<td style="white-space: nowrap;">'
 
@@ -2139,7 +2154,12 @@ function Invoke-NinjaOneTenantSync {
         $Token = Get-NinjaOneToken -configuration $Configuration -WebSession $NinjaSession
 
         #Write-Information "Ninja Body: $($NinjaOrgUpdate | ConvertTo-Json -Depth 100)"
-        $Result = Invoke-WebRequest -WebSession $NinjaSession -Uri "https://$($Configuration.Instance)/api/v2/organization/$($MappedTenant.IntegrationId)/custom-fields" -Method PATCH -Headers @{Authorization = "Bearer $($token.access_token)" } -ContentType 'application/json; charset=utf-8' -Body ($NinjaOrgUpdate | ConvertTo-Json -Depth 100)
+        try {
+            $Result = Invoke-WebRequest -WebSession $NinjaSession -Uri "https://$($Configuration.Instance)/api/v2/organization/$($MappedTenant.IntegrationId)/custom-fields" -Method PATCH -Headers @{Authorization = "Bearer $($token.access_token)" } -ContentType 'application/json; charset=utf-8' -Body ($NinjaOrgUpdate | ConvertTo-Json -Depth 100)
+        } catch {
+            $ErrorMessage = Get-CippException -Exception $_
+            Write-LogMessage -tenant $TenantFilter -API 'NinjaOneSync' -message "NinjaOne rejected the organization custom fields for $($Customer.displayName), so they were not updated: $($ErrorMessage.NormalizedError)" -Sev 'Warning' -LogData $ErrorMessage
+        }
 
 
 
@@ -2295,7 +2315,7 @@ function Invoke-NinjaOneTenantSync {
             Add-CIPPAzDataTableEntity @MappingTable -Entity $CurrentItem -Force
         }
 
-        Write-LogMessage -tenant $Customer.defaultDomainName -API 'NinjaOneSync' -message "Completed NinjaOne Sync for $($Customer.displayName). Queued for $((New-TimeSpan -Start $StartQueueTime -End $StartTime).TotalSeconds) seconds. Data fetched in $((New-TimeSpan -Start $StartTime -End $FetchEnd).TotalSeconds) seconds. Total processing time $((New-TimeSpan -Start $StartTime -End (Get-Date)).TotalSeconds) seconds" -Sev 'info'
+        Write-LogMessage -tenant $Customer.defaultDomainName -API 'NinjaOneSync' -message "Completed NinjaOne Sync for $($Customer.displayName). Queued for $((New-TimeSpan -Start $StartQueueTime -End $StartTime).TotalSeconds) seconds. Data fetched in $((New-TimeSpan -Start $StartTime -End $FetchEnd).TotalSeconds) seconds. Total processing time $((New-TimeSpan -Start $StartTime -End (Get-Date)).TotalSeconds) seconds" -Sev 'Info'
 
     } catch {
         $Message = if ($_.ErrorDetails.Message) {
@@ -2309,6 +2329,15 @@ function Invoke-NinjaOneTenantSync {
         $CurrentItem | Add-Member -NotePropertyName lastEndTime -NotePropertyValue ([string]$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'))) -Force
         $CurrentItem | Add-Member -NotePropertyName lastStatus -NotePropertyValue 'Failed' -Force
         Add-CIPPAzDataTableEntity @MappingTable -Entity $CurrentItem -Force
+        # A failed run must not leave devices cached, or the next run would skip them
+        if ($DeviceTable) {
+            try {
+                $StaleDevices = Get-CIPPAzDataTableEntity @DeviceTable -Filter $DeviceFilter -Property PartitionKey, RowKey
+                if ($StaleDevices) { Remove-CIPPAzDataTableEntity -Force @DeviceTable -Entity $StaleDevices }
+            } catch {
+                Write-LogMessage -tenant $Customer.defaultDomainName -API 'NinjaOneSync' -message "Could not clear the NinjaOne device cache after the failed sync: $($_.Exception.Message)" -Sev 'Warning'
+            }
+        }
     } finally {
         $NinjaSession.Dispose()
     }

@@ -103,11 +103,52 @@ Describe 'Get-NinjaOneOrgFieldBody' {
         $Models = New-TestModels
         $Models.UsersSummary.Users = @(1..120 | ForEach-Object { New-TestUser $_ })
         $Models.UsersSummary.Total = 250
-        $Body = Get-TestField UsersSummary $Models
+        $Body = Get-NinjaOneOrgFieldBody -Field UsersSummary -Model $Models.UsersSummary -MaxLength ([int]::MaxValue)
         ([regex]::Matches($Body, '<tr>').Count - 1) | Should -Be 100
         $Body | Should -Match '250 users found in Tenant'
         $Body | Should -Match 'Only the first 100 users are displayed here\. To see all users please <a href="https://cipp\.example/users"[^>]*>view users in CIPP</a>'
         $Body | Should -Match 'border-left:4px solid #F79009'
+    }
+
+    It 'drops users until the users table fits the field length budget' {
+        $Models = New-TestModels
+        $Models.UsersSummary.Users = @(1..100 | ForEach-Object { New-TestUser $_ })
+        $Models.UsersSummary.Total = 100
+        $Body = Get-TestField UsersSummary $Models
+        $Body.Length | Should -BeLessOrEqual 150000
+        $Rows = [regex]::Matches($Body, '<tr>').Count - 1
+        $Rows | Should -BeGreaterThan 0
+        $Rows | Should -BeLessThan 100
+        $Body | Should -Match '>User 1</td>'
+        $Body | Should -Match '100 users found in Tenant'
+        $Body | Should -Match "Only the first $Rows users are displayed here\."
+    }
+
+    It 'drops tenant summary rows until the field fits the length budget and keeps the totals' {
+        $Models = New-TestModels
+        $Models.TenantSummary.Details.Domains = @(1..400 | ForEach-Object { "domain$_.fabrikam.example" })
+        $Models.TenantSummary.Licenses.Items = @(1..300 | ForEach-Object { @{ Name = "License $_"; Active = 10; Consumed = 6; Unused = 4 } })
+        $Models.TenantSummary.Standards.Items = @(1..300 | ForEach-Object { @{ Standard = "Standard $_"; Template = 'Baseline'; Actions = @('Remediate', 'Report') } })
+        $Full = Get-NinjaOneOrgFieldBody -Field TenantSummary -Model $Models.TenantSummary -SyncedAt $script:AsOf -MaxLength ([int]::MaxValue)
+        $Full.Length | Should -BeGreaterThan 150000
+        $Body = Get-TestField TenantSummary $Models
+        $Body.Length | Should -BeLessOrEqual 150000
+        $Body | Should -Match '>License 1</td>'
+        $Body | Should -Not -Match '>License 300</td>'
+        $Body | Should -Match '>Standard 1</td>'
+        [regex]::Matches($Body, '>300</span>').Count | Should -Be 2
+        $Body | Should -Match 'Turn on MFA'
+    }
+
+    It 'lists five devices per user and counts the rest so one enrollment account cannot fill the field' {
+        $Models = New-TestModels
+        $Models.UsersSummary.Users[0].Devices = @(1..400 | ForEach-Object { @{ Name = "PC-$_"; Url = 'https://app.ninjarmm.com/#/deviceDashboard/1/overview'; Compliant = $true; Os = 'Windows'; LastLogin = '2026-10-19' } })
+        $Body = Get-TestField UsersSummary $Models
+        ([regex]::Matches($Body, '>PC-\d+</a>').Count) | Should -Be 7
+        $Body | Should -Match '>PC-5</a>'
+        $Body | Should -Not -Match '>PC-6</a>'
+        $Body | Should -Match '\+395 more'
+        ([regex]::Matches($Body, '<tr>').Count - 1) | Should -Be 3
     }
 
     It 'uses nothing the NinjaOne sanitiser strips in <Field>' -ForEach @(@{ Field = 'TenantLinks' }, @{ Field = 'TenantSummary' }, @{ Field = 'UsersSummary' }) {

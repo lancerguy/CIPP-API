@@ -494,6 +494,26 @@ Describe 'Push-BECRun' {
         $script:Saved.Results.AnalysisWindowDays | Should -Be 7
     }
 
+    It 'uses the window the technician chose (1-30 days) and never asks about the licence then' {
+        Mock New-GraphGetRequest { [pscustomobject]@{ assignedPlans = @([pscustomobject]@{ service = 'AADPremiumService'; capabilityStatus = 'Enabled' }) } } -ParameterFilter { $uri -like '*assignedPlans*' }
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 14 })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 14
+        Should -Invoke Get-CIPPBecMessageTrace -ParameterFilter { ($EndDate - $StartDate).TotalDays -eq 14 }
+        Should -Invoke New-GraphGetRequest -Times 0 -ParameterFilter { $uri -like '*assignedPlans*' } -Because 'the chosen window replaces the licence-based default'
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = '3' })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 3 -Because 'a queue item carries the number as text'
+    }
+
+    It 'falls back to the licence-based window when the chosen one is out of range or not a number' {
+        Mock New-GraphGetRequest { [pscustomobject]@{ assignedPlans = @([pscustomobject]@{ service = 'AADPremiumService'; capabilityStatus = 'Enabled' }) } } -ParameterFilter { $uri -like '*assignedPlans*' }
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 45 })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 30
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 0 })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 30
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 'soon' })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 30
+    }
+
     It 'classifies a user without a mailbox as skipped mailbox checks, not failed ones' {
         Mock Get-CIPPBecMailboxInventory { $E = New-CIPPBecCollectorResult -Data @() -Error 'Get-Mailbox: Ex41BAF5|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|The specified mailbox doesn''t exist.'; [pscustomobject]@{ MailboxState = $E; Delegations = $E; AddIns = $E } }
         Invoke-BecRun -Item $script:Item
@@ -521,6 +541,44 @@ Describe 'Push-BECRun' {
         $Rule.RiskReasons | Should -Contain 'Forwards or redirects mail to an external address'
         $Rule.RiskReasons | Should -Contain 'Deletes messages'
         $Rule.RiskReasons | Should -Contain 'Acts on all incoming mail'
+    }
+
+    It 'keeps a disabled suspicious rule in the report but does not score it as a current rule' {
+        Mock New-ExoRequest {
+            switch ($cmdlet) {
+                'Get-AdminAuditLogConfig' { [pscustomobject]@{ UnifiedAuditLogIngestionEnabled = $true } }
+                'Get-InboxRule' { [pscustomobject]@{ Name = 'old forwarder'; Identity = 'r10'; Enabled = $false; ForwardTo = @('attacker@evil.example'); DeleteMessage = $true } }
+                'Get-MailboxJunkEmailConfiguration' { [pscustomobject]@{ TrustedSendersAndDomains = @(); BlockedSendersAndDomains = @() } }
+                'Get-AcceptedDomain' { [pscustomobject]@{ DomainName = 'contoso.com' } }
+                default { @() }
+            }
+        }
+        Invoke-BecRun -Item ($script:Item + @{ Scope = 'Full' })
+        $Rule = @($script:Saved.Results.NewRules)[0]
+        $Rule.Suspicious | Should -BeTrue -Because 'the content is still suspicious'
+        $Rule.Risk | Should -Be 'High' -Because 'Risk describes the content; Enabled carries the state'
+        $Rule.Enabled | Should -BeFalse
+        $R = $script:Saved.Results
+        ($R.Score.Breakdown | Where-Object { $_.Signal -eq 'SuspiciousRules' }).Applied | Should -BeFalse
+        ($R.Score.Breakdown | Where-Object { $_.Signal -eq 'NewRules' }).Applied | Should -BeFalse
+    }
+
+    It 'marks a rule recently changed when Enable-InboxRule re-enabled it in the window' {
+        Mock New-ExoRequest {
+            switch ($cmdlet) {
+                'Get-AdminAuditLogConfig' { [pscustomobject]@{ UnifiedAuditLogIngestionEnabled = $true } }
+                'Get-InboxRule' { [pscustomobject]@{ Name = 'Old forwarder'; Identity = 'r11'; Enabled = $true; ForwardTo = @('attacker@evil.example') } }
+                'Get-MailboxJunkEmailConfiguration' { [pscustomobject]@{ TrustedSendersAndDomains = @(); BlockedSendersAndDomains = @() } }
+                'Get-AcceptedDomain' { [pscustomobject]@{ DomainName = 'contoso.com' } }
+                default { @() }
+            }
+        }
+        Mock Search-CIPPBecAuditLog -ParameterFilter { $Operations -contains 'Enable-InboxRule' } {
+            [pscustomobject]@{ Complete = $true; Cap = $null; Pages = 1; Records = @([pscustomobject]@{ Identity = 'e1'; Operation = 'Enable-InboxRule'; AuditData = [pscustomobject]@{ Operation = 'Enable-InboxRule'; UserId = 'victim@contoso.com'; CreationTime = '2026-08-19T01:00:00Z'; ClientIP = '203.0.113.10'; ObjectId = 'victim@contoso.com\Old forwarder' } }) }
+        }
+        Invoke-BecRun -Item ($script:Item + @{ Scope = 'Full' })
+        $Rule = @($script:Saved.Results.NewRules)[0]
+        $Rule.RecentlyChanged | Should -BeTrue -Because 'Enable-InboxRule carries the rule identity this window'
     }
 
     It 'marks a rule suspicious only when it hides mail with a reason to, not for an ordinary delete or archive rule' {

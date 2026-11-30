@@ -6,14 +6,13 @@ function Invoke-HuduExtensionSync {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [object]$Configuration,
-
-        [Parameter(Mandatory = $true)]
         [string]$TenantFilter
     )
     try {
-        Connect-HuduAPI -configuration $Configuration | Out-Null
-        $Configuration = $Configuration.Hudu
+        # Stored config only: a caller must not be able to switch on LAPS or BitLocker sync.
+        $ExtensionTable = Get-CIPPTable -TableName Extensionsconfig
+        $Configuration = ((Get-CIPPAzDataTableEntity @ExtensionTable).config | ConvertFrom-Json).Hudu
+        Connect-HuduAPI | Out-Null
         $Culture = Get-CippExtensionCulture -Value $Configuration.Locale
         $TimeZone = try { [TimeZoneInfo]::FindSystemTimeZoneById([string]$env:CIPP_TIMEZONE) } catch { [TimeZoneInfo]::Utc }
         $Tenant = Get-Tenants -TenantFilter $TenantFilter -IncludeErrors
@@ -75,7 +74,7 @@ function Invoke-HuduExtensionSync {
         $company_id = $TenantMap.IntegrationId
         $HuduCompany = Get-HuduCompanies -Id $company_id
         if ($HuduCompany.archived -eq $true) {
-            Write-Host "Company $($HuduCompany.name) is archived. Skipping sync."
+            Write-Information "Company $($HuduCompany.name) is archived. Skipping sync."
             $ReturnObject = [PSCustomObject]@{
                 Name    = $Tenant.displayName
                 Users   = 0
@@ -140,10 +139,10 @@ function Invoke-HuduExtensionSync {
             $CreateUsers = $false
             $People = [System.Collections.Generic.List[object]]::new()
             $CompanyResult.Errors.add("Company: Unable to fetch People $_")
-            Write-Host "Hudu People - Error: $_"
+            Write-Information "Hudu People - Error: $_"
         }
 
-        Write-Host "Configuration: $($Configuration | ConvertTo-Json)"
+        Write-Information "Configuration: $($Configuration | ConvertTo-Json)"
 
         try {
             if (![string]::IsNullOrEmpty($DeviceLayoutId)) {
@@ -182,7 +181,7 @@ function Invoke-HuduExtensionSync {
             $CreateDevices = $false
             $HuduDevices = [System.Collections.Generic.List[object]]::new()
             $CompanyResult.Errors.add("Company: Unable to fetch Devices $_")
-            Write-Host "Hudu Devices - Error: $_"
+            Write-Information "Hudu Devices - Error: $_"
         }
 
         # Hudu people by the addresses they can match: Email Address field values, primary_mail, and ConnectWise Manage and Halo contact emails.
@@ -252,8 +251,9 @@ function Invoke-HuduExtensionSync {
         # Only asset to asset relations are checked below, so only those are cached
         $RelationKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         if ($null -ne $RelationsCacheAgeMinutes -and $RelationsCacheAgeMinutes -lt $HuduRelationsCacheTTLMinutes) {
-            foreach ($CachedRelationRow in Get-CIPPAzDataTableEntity @HuduRelationsCache -Filter "PartitionKey eq 'HuduRelation'") {
-                $null = $RelationKeys.Add("$($CachedRelationRow.FromableType)|$($CachedRelationRow.FromableId)|$($CachedRelationRow.ToableType)|$($CachedRelationRow.ToableId)")
+            # The cache is account-wide, so stream it rather than hold every row in each concurrent sync
+            Get-CIPPAzDataTableEntity @HuduRelationsCache -Filter "PartitionKey eq 'HuduRelation'" -Property PartitionKey, RowKey, FromableType, FromableId, ToableType, ToableId -Stream | ForEach-Object {
+                $null = $RelationKeys.Add("$($_.FromableType)|$($_.FromableId)|$($_.ToableType)|$($_.ToableId)")
             }
         } else {
             # Stamped first so syncs starting during the refresh read the existing rows instead of refreshing too
@@ -501,14 +501,30 @@ function Invoke-HuduExtensionSync {
 
         $AllConditionalAccessPolicies = $ExtensionCache.ConditionalAccess
 
+        # CA classes a user as guest/external by userType + #EXT# UPN. The legacy 'GuestsOrExternalUsers'
+        # token in includeUsers/excludeUsers means every category, the guest blocks list categories.
+        # ponytail: an enumerated externalTenants list is treated as all tenants (documentation sync, not
+        # worth a tenant lookup per run); Get-CIPPExternalDomainTenant resolves it if that ever matters
+        $GuestUsers = @(foreach ($User in $Users) {
+                $IsExt = [string]$User.userPrincipalName -like '*#EXT#*'
+                $Category = if ($User.userType -eq 'Guest') { if ($IsExt) { 'b2bCollaborationGuest' } else { 'internalGuest' } } elseif ($IsExt) { 'b2bCollaborationMember' }
+                if ($Category) { [pscustomobject]@{ id = $User.id; Category = $Category } }
+            })
+        $GuestIdsFor = {
+            param($UserRefs, $GuestBlock)
+            $Types = if ($UserRefs -contains 'GuestsOrExternalUsers') { 'internalGuest', 'b2bCollaborationGuest', 'b2bCollaborationMember' } else { @(([string]$GuestBlock.guestOrExternalUserTypes -split ',').Trim()) }
+            foreach ($Guest in $GuestUsers) { if ($Types -contains $Guest.Category) { $Guest.id } }
+        }
+
         $ConditionalAccessMembers = foreach ($CAPolicy in $AllConditionalAccessPolicies) {
             [System.Collections.Generic.List[PSCustomObject]]$CAMembers = @()
 
             if ($CAPolicy.conditions.users.includeUsers -contains 'All') {
                 $Users | ForEach-Object { $null = $CAMembers.add($_.id) }
             } else {
-                $CAPolicy.conditions.users.includeUsers | ForEach-Object { $null = $CAMembers.add($_) }
+                $CAPolicy.conditions.users.includeUsers | Where-Object { $_ -ne 'GuestsOrExternalUsers' } | ForEach-Object { $null = $CAMembers.add($_) }
             }
+            foreach ($GuestId in (& $GuestIdsFor $CAPolicy.conditions.users.includeUsers $CAPolicy.conditions.users.includeGuestsOrExternalUsers)) { $null = $CAMembers.add($GuestId) }
 
             foreach ($CAIGroup in $CAPolicy.conditions.users.includeGroups) {
                 foreach ($Member in $GroupById.Find($CAIGroup).Members) {
@@ -533,6 +549,7 @@ function Invoke-HuduExtensionSync {
 
             if ($CAMembers) {
                 $CAPolicy.conditions.users.excludeUsers | ForEach-Object { $null = $CAMembers.remove($_) }
+                foreach ($GuestId in (& $GuestIdsFor $CAPolicy.conditions.users.excludeUsers $CAPolicy.conditions.users.excludeGuestsOrExternalUsers)) { $null = $CAMembers.remove($GuestId) }
 
                 foreach ($CAEGroup in $CAPolicy.conditions.users.excludeGroups) {
                     foreach ($Member in $GroupById.Find($CAEGroup).Members) {
@@ -1240,13 +1257,16 @@ function Invoke-HuduExtensionSync {
 
 
         $DashParams = @{
-            Tenant   = $Tenant
-            Links    = $Links
-            Domains  = $Domains
-            Licenses = $Licenses
-            Roles    = $Roles
-            Users    = $OutputUsers
-            Culture  = $Culture
+            Tenant               = $Tenant
+            Links                = $Links
+            Domains              = $Domains
+            Licenses             = $Licenses
+            Roles                = $Roles
+            Users                = $OutputUsers
+            Culture              = $Culture
+            ShowLicenseFull      = [bool]$Configuration.ShowLicenseFullWarning
+            ShowLicenseNearFull  = [bool]$Configuration.ShowLicenseNearFullWarning
+            ShowGlobalAdminCount = [bool]$Configuration.ShowGlobalAdminCountWarning
         }
         $DashTitle = "Microsoft 365 - $($Tenant.displayName)"
         $DashSet = $false

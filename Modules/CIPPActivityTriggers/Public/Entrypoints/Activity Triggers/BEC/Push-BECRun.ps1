@@ -58,15 +58,21 @@ function Push-BECRun {
             return
         }
         $Heuristics = Get-CIPPBecHeuristics
-        $WindowDays = [int]($Heuristics.window.days ?? 7)
-        # A user licensed for Entra ID P1/P2 gets the 30-day window those plans keep sign-in and directory audit logs for.
-        try {
-            $UserPlans = New-GraphGetRequest -uri "https://graph.microsoft.com/v1.0/users/$($SuspectUser)?`$select=assignedPlans" -tenantid $TenantFilter -AsApp $true
-            if (@($UserPlans.assignedPlans | Where-Object { $_.service -eq 'AADPremiumService' -and $_.capabilityStatus -eq 'Enabled' }).Count -gt 0) {
-                $WindowDays = [int]($Heuristics.window.premiumDays ?? $WindowDays)
+        # The window the technician chose when starting the run (1-30 days) wins; anything else is decided here.
+        $RequestedWindow = $Item.WindowDays -as [int]
+        if ($RequestedWindow -ge 1 -and $RequestedWindow -le 30) {
+            $WindowDays = $RequestedWindow
+        } else {
+            $WindowDays = [int]($Heuristics.window.days ?? 7)
+            # A user licensed for Entra ID P1/P2 gets the 30-day window those plans keep sign-in and directory audit logs for.
+            try {
+                $UserPlans = New-GraphGetRequest -uri "https://graph.microsoft.com/v1.0/users/$($SuspectUser)?`$select=assignedPlans" -tenantid $TenantFilter -AsApp $true
+                if (@($UserPlans.assignedPlans | Where-Object { $_.service -eq 'AADPremiumService' -and $_.capabilityStatus -eq 'Enabled' }).Count -gt 0) {
+                    $WindowDays = [int]($Heuristics.window.premiumDays ?? $WindowDays)
+                }
+            } catch {
+                Write-Information "BEC: could not read the plans of $SuspectUser, using the $WindowDays-day window: $($_.Exception.Message)"
             }
-        } catch {
-            Write-Information "BEC: could not read the plans of $SuspectUser, using the $WindowDays-day window: $($_.Exception.Message)"
         }
         $endDate = (Get-Date).ToUniversalTime()
         $startDate = $endDate.AddDays(-$WindowDays)
@@ -314,7 +320,7 @@ function Push-BECRun {
                 # Inbox-rule, safelist and sharing changes are all user-scoped to the same mailbox and window;
                 # only their operations differ, and the unified-audit-log session is the slow part. One combined
                 # search feeds all three (partitioned by operation locally) instead of three separate sessions.
-                $RuleOps = @('New-InboxRule', 'Set-InboxRule', 'Remove-InboxRule', 'UpdateInboxRules')
+                $RuleOps = @('New-InboxRule', 'Set-InboxRule', 'Remove-InboxRule', 'Enable-InboxRule', 'UpdateInboxRules')
                 $SafelistOps = @('Set-MailboxJunkEmailConfiguration')
                 $SharingOps = @('SharingSet', 'SharingInvitationCreated', 'AnonymousLinkCreated', 'AnonymousLinkUpdated', 'SecureLinkCreated', 'SecureLinkUpdated', 'AddedToSecureLink', 'CompanyLinkCreated')
                 $ChangeSearch = $null
@@ -368,7 +374,8 @@ function Push-BECRun {
                 }
 
                 # inbox rules carry no timestamps, so 'recent' = name-matches an audit event in the window; Outlook-client changes (UpdateInboxRules) carry no rule name and stay unflagged
-                $RecentRuleNames = @($RuleChangesLog | Where-Object { $_.Operation -in 'New-InboxRule', 'Set-InboxRule' } | ForEach-Object { ($_.RuleName -split '\\')[-1] })
+                # Enable-InboxRule counts because re-enabling an old forwarder makes it live again
+                $RecentRuleNames = @($RuleChangesLog | Where-Object { $_.Operation -in 'New-InboxRule', 'Set-InboxRule', 'Enable-InboxRule' } | ForEach-Object { ($_.RuleName -split '\\')[-1] })
                 $LowVisibilityRegex = [string]$Heuristics.inboxRules.lowVisibilityFolderRegex
                 $SensitiveNameRegex = [string]$Heuristics.inboxRules.sensitiveNameRegex
                 $SensitiveKeywordRegex = [string]$Heuristics.inboxRules.sensitiveKeywordRegex
@@ -583,7 +590,7 @@ function Push-BECRun {
             }
 
             'Tenant' {
-                $HasIntune = & $HasPlan 'INTUNE_A', 'MDM_Services', 'EMS', 'SCCM', 'MICROSOFTINTUNEPLAN1'
+                $HasIntune = & $HasPlan 'INTUNE_A', 'MDM_Services', 'EMS', 'SCCM', 'MICROSOFTINTUNEPLAN1', 'INTUNE_EDU'
                 # The rogue-application catalog (CIPP MaliciousApps.json + the Huntress feed) keyed by lowercase
                 # appId; shared with the consent collector so every section matches the same list.
                 $RogueAppFeed = Get-CIPPBecRogueAppFeed
@@ -879,8 +886,9 @@ function Push-BECRun {
                 Write-Information 'Full scope: risk state'
                 $Risk = if ($HasEntraP2) { & $Collect 'RiskState' { Get-CIPPBecRiskState -TenantFilter $TenantFilter -UserId $SuspectUser -StartDate $startDate } } else { & $Skip 'requires Entra ID P2 (Identity Protection)' }
                 & $Mark 'RiskState' $Risk
-                # MailRecords: the raw records, for the attacker-activity pass (not part of the case)
-                & $Save @{ MailActivity = @($Activity.Data); MailActivitySummary = $Activity.Summary; MailRecords = @($Activity.Records | Where-Object { $_ }); RiskState = $Risk.Data }
+                & $Save @{ MailActivity = @($Activity.Data); MailActivitySummary = $Activity.Summary; RiskState = $Risk.Data }
+                # The raw records are for the attacker-activity pass only (not part of the case), so they get a row no other phase reads
+                Set-CIPPBecRunState -CaseId $CaseId -Section 'z-MailRecords' -Values @{ MailRecords = @($Activity.Records | Where-Object { $_ }) }
             }
 
             { $_ -in @('IPAnalysis', 'IPPeers') } {

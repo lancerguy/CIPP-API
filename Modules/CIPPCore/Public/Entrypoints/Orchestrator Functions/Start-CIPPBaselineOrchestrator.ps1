@@ -51,6 +51,24 @@ function Start-CIPPBaselineOrchestrator {
         }
     }
 
+    # Expired tenant overrides are removed before resolving, so the baselines they replaced apply again.
+    try {
+        $DeltaTable = Get-CippTable -tablename 'Baselines'
+        $Now = [datetimeoffset]::UtcNow.ToUnixTimeSeconds()
+        $ExpiredOverrides = @(Get-CIPPAzDataTableEntity @DeltaTable -Filter "PartitionKey eq 'standardItem' and templateId eq '' and scope eq 'tenant'").Where({ "$($_.expires)" -match '^\d+$' -and [int64]$_.expires -le $Now })
+        if ($ExpiredOverrides.Count -gt 0) {
+            Remove-CIPPAzDataTableEntity -Force @DeltaTable -Entity @($ExpiredOverrides)
+            $TenantLookup = Get-CIPPTenantLookup
+            foreach ($Override in $ExpiredOverrides) {
+                $OverrideTenant = $TenantLookup["$($Override.scopeId)"].defaultDomainName ?? "$($Override.scopeId)"
+                $null = Add-CIPPBaselineHistoryEvent -TenantFilter $OverrideTenant -Standard $Override.standardName -Mode 'triage' -TriggeredBy 'CIPP' -Outcome 'Override Expired' -Detail "The tenant override expired - the standard falls back to the inherited configuration. It was set by $($Override.updatedBy): $($Override.reason)"
+                Write-LogMessage -API 'Baselines' -tenant $OverrideTenant -message "The tenant override of $($Override.standardName) expired and was removed." -Sev 'Info'
+            }
+        }
+    } catch {
+        Write-LogMessage -API 'Baselines' -message "Failed to remove expired tenant overrides: $($_.Exception.Message)" -Sev 'Error'
+    }
+
     # A manual run by a tenant-restricted role only reaches the tenants that role allows.
     $WorkItems = @(Get-CIPPBaselineWorkItems -TenantFilter $TenantFilter -StandardName $StandardName -TemplateId $TemplateId | Select-CippAllowedTenantData -TenantProperty 'TenantFilter')
 
@@ -166,24 +184,6 @@ function Start-CIPPBaselineOrchestrator {
             })
     }
     Write-LogMessage -API 'Baselines' -message "Baseline $Mode started by ${TriggeredBy}: $($WorkItems.Count) (tenant, standard) checks queued - Run $RunId" -Sev 'Info'
-
-    # 90-day history retention (design doc §4.3): prune on the scheduled run only. The newest
-    # row per (tenant, standard) partition always survives, even when it is older than 90 days.
-    if ($TriggeredBy -eq 'schedule') {
-        try {
-            $HistoryTable = Get-CippTable -tablename 'BaselineHistory'
-            $Cutoff = (Get-Date).AddDays(-90).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            $OldRows = Get-CIPPAzDataTableEntity @HistoryTable -Filter "Timestamp lt datetime'$Cutoff'"
-            $Prunable = foreach ($Partition in ($OldRows | Group-Object -Property PartitionKey)) {
-                # RowKeys are inverted ticks: the FIRST row sorted ascending is the newest.
-                $Sorted = $Partition.Group | Sort-Object -Property RowKey
-                $Sorted | Select-Object -Skip 1
-            }
-            if ($Prunable) { Remove-CIPPAzDataTableEntity -Force @HistoryTable -Entity @($Prunable) }
-        } catch {
-            Write-Information "Baseline history pruning skipped: $($_.Exception.Message)"
-        }
-    }
 
     Set-CippBaselineRunContext -RunId $null
     return $WorkItems.Count

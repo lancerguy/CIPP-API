@@ -139,6 +139,33 @@ Describe 'Write-AlertTrace' {
         (Get-WrittenRow -Message 'first').Keys | Should -Not -Contain 'AlertItem'
     }
 
+    It 'an empty run still resolves open items and drops an until-resolved snooze, without reading snoozes or AlertLastRun' {
+        $script:Existing = @(
+            (New-StoredRow -Message 'first'),
+            (New-StoredRow -Message 'second' -Status 'Snoozed' -SnoozeUntilResolved 'True' -SnoozeRowKey 'snooze-1')
+        )
+        $script:LastRun = @([pscustomobject]@{ PartitionKey = '20260920'; RowKey = 'contoso.onmicrosoft.com-Get-CIPPAlertSomething'; LogData = '[{"Message":"third"}]' })
+
+        $Result = Write-AlertTrace -cmdletName 'Get-CIPPAlertSomething' -tenantFilter 'contoso.onmicrosoft.com' -data @()
+
+        $Result | Should -BeNullOrEmpty
+        (Get-WrittenRow -Message 'first').Status | Should -Be 'Resolved'
+        (Get-WrittenRow -Message 'second').Status | Should -Be 'Resolved'
+        @($script:Removed | Where-Object { $_.Table -eq 'AlertSnooze' }).Count | Should -Be 1
+        Should -Invoke Get-CIPPActiveAlertSnoozes -Times 0 -Exactly
+        Should -Invoke Get-CIPPAzDataTableEntity -Times 0 -Exactly -ParameterFilter { $TableName -eq 'AlertLastRun' }
+    }
+
+    It 'an empty run with nothing stored reads only its own history and writes nothing' {
+        $script:LastRun = @([pscustomobject]@{ PartitionKey = '20260920'; RowKey = 'contoso.onmicrosoft.com-Get-CIPPAlertSomething'; LogData = '[{"Message":"first"}]' })
+
+        Write-AlertTrace -cmdletName 'Get-CIPPAlertSomething' -tenantFilter 'contoso.onmicrosoft.com' -data $null | Should -BeNullOrEmpty
+
+        $script:Writes.Count | Should -Be 0
+        Should -Invoke Get-CIPPAzDataTableEntity -Times 1 -Exactly
+        Should -Invoke Get-CIPPActiveAlertSnoozes -Times 0 -Exactly
+    }
+
     It 'reopens a resolved item, bumps the reopen count and returns it again' {
         $script:Existing = @(New-StoredRow -Message 'first' -Status 'Resolved' -ReopenCount '1' -ResolvedAt '2026-09-21T10:00:00.0000000Z')
 
@@ -290,6 +317,27 @@ Describe 'Write-AlertTrace' {
             Set-CippScheduledTaskContext -TaskId $null
         }
         ($Empty.Reported, $Empty.New) | Should -Be @($true, 0)
+    }
+
+    It 'counts the items still open after the run, so a fully cleared alert reads zero' {
+        $Run = @{}
+        try {
+            Set-CippScheduledTaskContext -TaskId 'task1' -AlertRun $Run
+            $script:Existing = @((New-StoredRow -Message 'kept'), (New-StoredRow -Message 'gone'))
+            $null = Write-AlertTrace -cmdletName 'Get-CIPPAlertSomething' -tenantFilter 'contoso.onmicrosoft.com' -data @([pscustomobject]@{ Message = 'kept' })
+            $Run.Open | Should -Be 1
+
+            $Run.Clear()
+            $null = Write-AlertTrace -cmdletName 'Get-CIPPAlertSomething' -tenantFilter 'contoso.onmicrosoft.com' -data @()
+            ($Run.Open, $Run.Resolved) | Should -Be @(0, 2)
+
+            $Run.Clear()
+            $script:Existing = @(New-StoredRow -Message 'recent' -LastSeen ([datetime]::UtcNow.ToString('o')))
+            $null = Write-AlertTrace -cmdletName 'Get-CIPPAlertSomething' -tenantFilter 'contoso.onmicrosoft.com' -data @() -Append
+            ($Run.Open, $Run.Resolved) | Should -Be @(1, 0)
+        } finally {
+            Set-CippScheduledTaskContext -TaskId $null
+        }
     }
 
     It 'drops rows hashed from the whole item once every item in the run has a key field' {

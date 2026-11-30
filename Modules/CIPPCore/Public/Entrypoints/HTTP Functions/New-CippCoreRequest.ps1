@@ -44,9 +44,7 @@ function New-CippCoreRequest {
         }
     }
 
-    $DisabledEndpoint = $FeatureFlags | Where-Object {
-        $_.Enabled -eq $false -and $_.Endpoints -contains $Request.Params.CIPPEndpoint
-    } | Select-Object -First 1
+    $DisabledEndpoint = foreach ($Flag in @($FeatureFlags)) { if ($Flag.Enabled -eq $false -and $Flag.Endpoints -contains $Request.Params.CIPPEndpoint) { $Flag; break } }
 
     if ($DisabledEndpoint) {
         Write-Information "Endpoint $($Request.Params.CIPPEndpoint) is disabled via feature flag: $($DisabledEndpoint.Name)"
@@ -65,7 +63,7 @@ function New-CippCoreRequest {
     }
 
     # Block all API calls except /api/me when subscription has ended
-    if ($env:cipp_hosted_subscription_ended -and $Request.Params.CIPPEndpoint -ne 'me') {
+    if ([System.Environment]::GetEnvironmentVariable('cipp_hosted_subscription_ended') -and $Request.Params.CIPPEndpoint -ne 'me') {
         $HttpTotalStopwatch.Stop()
         return ([HttpResponseContext]@{
                 StatusCode = [HttpStatusCode]::Forbidden
@@ -73,7 +71,8 @@ function New-CippCoreRequest {
             })
     }
 
-    if ($Request.Headers.'X-CIPP-Version') {
+    # The stored frontend version is kept in the process environment, shared by every worker, so a client on that version costs no table read
+    if ($Request.Headers.'X-CIPP-Version' -and $Request.Headers.'X-CIPP-Version' -ne [System.Environment]::GetEnvironmentVariable('CIPP_FRONTEND_VERSION')) {
         $Table = Get-CippTable -tablename 'Version'
         $FrontendVer = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'Version' and RowKey eq 'frontend'"
 
@@ -83,9 +82,49 @@ function New-CippCoreRequest {
                     RowKey       = 'frontend'
                     Version      = $Request.Headers.'X-CIPP-Version'
                 }) -Force
-        } elseif ([semver]$FrontendVer.Version -gt [semver]$Request.Headers.'X-CIPP-Version') {
-            Write-Warning "Client version $($Request.Headers.'X-CIPP-Version') is older than the current frontend version $($FrontendVer.Version)"
+            [System.Environment]::SetEnvironmentVariable('CIPP_FRONTEND_VERSION', [string]$Request.Headers.'X-CIPP-Version')
+        } else {
+            [System.Environment]::SetEnvironmentVariable('CIPP_FRONTEND_VERSION', [string]$FrontendVer.Version)
+            if ([semver]$FrontendVer.Version -gt [semver]$Request.Headers.'X-CIPP-Version') {
+                Write-Warning "Client version $($Request.Headers.'X-CIPP-Version') is older than the current frontend version $($FrontendVer.Version)"
+            }
         }
+    }
+
+    # A request names a tenant (tenantFilter) or a tenant group (tenantGroup), in the query or the body, never both. A group
+    # runs the endpoint's All Tenants path with the request scope narrowed to the group, so endpoints see
+    # tenantFilter=AllTenants and tenantGroup in the query, on a copy.
+    $BodyTenantFilter = foreach ($Value in @($Request.Body.tenantFilter)) { if ($Value) { $Value; break } }
+    $BodyTenantFilter = [string]($BodyTenantFilter.value ?? $BodyTenantFilter)
+    if ([string]$Request.Query.tenantFilter -like 'group:*' -or $BodyTenantFilter -like 'group:*') {
+        return ([HttpResponseContext]@{
+                StatusCode = [HttpStatusCode]::BadRequest
+                Body       = 'Send a tenant group as tenantGroup, not tenantFilter.'
+            })
+    }
+    $TenantGroup = $Request.Query.tenantGroup ?? $(foreach ($Value in @($Request.Body.tenantGroup)) { if ($Value) { $Value; break } })
+    if ($TenantGroup) {
+        if (@($FeatureFlags).Where({ $_.Id -eq 'TenantGroupSelector' -and -not $_.Enabled }).Count) {
+            return ([HttpResponseContext]@{
+                    StatusCode = [HttpStatusCode]::BadRequest
+                    Body       = 'Tenant group selection is turned off. Enable it in Application Settings > Features.'
+                })
+        }
+        if ($Request.Query.tenantFilter -or $BodyTenantFilter) {
+            return ([HttpResponseContext]@{
+                    StatusCode = [HttpStatusCode]::BadRequest
+                    Body       = 'Send tenantFilter or tenantGroup, not both.'
+                })
+        }
+        $Query = @{}
+        if ($Request.Query -is [System.Collections.IDictionary]) {
+            foreach ($Key in $Request.Query.Keys) { $Query[$Key] = $Request.Query[$Key] }
+        } else {
+            foreach ($Property in $Request.Query.PSObject.Properties) { $Query[$Property.Name] = $Property.Value }
+        }
+        $Query.tenantFilter = 'AllTenants'
+        $Query.tenantGroup = $TenantGroup
+        $Request.Query = $Query
     }
 
     $HttpTrigger = @{
@@ -97,7 +136,8 @@ function New-CippCoreRequest {
         # Set script scope variables for Graph API to indicate HTTP request/high priority
         $script:XMsThrottlePriority = 'high'
 
-        if ((Get-Command -Name $FunctionName -ErrorAction SilentlyContinue) -or $FunctionName -eq 'Invoke-Me') {
+        # Invoke-Me is not a function: looking it up misses and searches every module on disk
+        if ($FunctionName -eq 'Invoke-Me' -or $ExecutionContext.InvokeCommand.GetCommand($FunctionName, 'Function')) {
             try {
                 $swAccess = [System.Diagnostics.Stopwatch]::StartNew()
                 $Access = Test-CIPPAccess -Request $Request
@@ -106,9 +146,11 @@ function New-CippCoreRequest {
                 if ($FunctionName -eq 'Invoke-Me') {
                     $HttpTotalStopwatch.Stop()
                     $HttpTimings['Total'] = $HttpTotalStopwatch.Elapsed.TotalMilliseconds
-                    $HttpTimingsRounded = [ordered]@{}
-                    foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
-                    Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+                    if ($DebugPreference -ne 'SilentlyContinue') {
+                        $HttpTimingsRounded = [ordered]@{}
+                        foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
+                        Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+                    }
                     return $Access
                 }
                 # One access line per real endpoint call; /me returns above and the
@@ -122,11 +164,13 @@ function New-CippCoreRequest {
                 Write-Information "Access denied for $FunctionName$($DeniedUser) : $($_.Exception.Message)"
                 $HttpTotalStopwatch.Stop()
                 $HttpTimings['Total'] = $HttpTotalStopwatch.Elapsed.TotalMilliseconds
-                $HttpTimingsRounded = [ordered]@{}
-                foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
-                Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+                if ($DebugPreference -ne 'SilentlyContinue') {
+                    $HttpTimingsRounded = [ordered]@{}
+                    foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
+                    Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+                }
                 return ([HttpResponseContext]@{
-                        StatusCode = [HttpStatusCode]::Forbidden
+                        StatusCode = if ($_.Exception -is [System.ArgumentException]) { [HttpStatusCode]::BadRequest } else { [HttpStatusCode]::Forbidden }
                         Body       = $_.Exception.Message
                     })
             }
@@ -161,7 +205,7 @@ function New-CippCoreRequest {
                 $script:CippAllowedGroupsStorage.Value = $null
             }
 
-            $ErrorMark = $global:Error[0]
+            $ErrorMark = if ($global:Error.Count) { $global:Error[0] }
             $HttpResponse = $null
             try {
                 Write-Debug "Access: $Access"
@@ -194,7 +238,7 @@ function New-CippCoreRequest {
                     $HttpTimings['InvokeEndpoint'] = $swInvoke.Elapsed.TotalMilliseconds
 
                     # Filter to only return HttpResponseContext objects
-                    $HttpResponse = $Response | Where-Object { $_.PSObject.TypeNames -eq 'Microsoft.Azure.Functions.PowerShellWorker.HttpResponseContext' } | Select-Object -First 1
+                    $HttpResponse = foreach ($Item in @($Response)) { if ($Item.PSObject.TypeNames -eq 'Microsoft.Azure.Functions.PowerShellWorker.HttpResponseContext') { $Item; break } }
                     if (-not $HttpResponse) {
                         # If no valid response context found, create a default success response
                         $HttpResponse = if ($Response.PSObject.Properties.Name -contains 'StatusCode' -and $Response.PSObject.Properties.Name -contains 'Body') {
@@ -208,7 +252,7 @@ function New-CippCoreRequest {
             } catch {
                 Write-Warning "Exception occurred on HTTP trigger ($FunctionName): $($_.Exception.Message)"
                 $HttpResponse = [HttpResponseContext]@{
-                    StatusCode = [HttpStatusCode]::InternalServerError
+                    StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
                     Body       = $_.Exception.Message
                 }
             }
@@ -232,16 +276,20 @@ function New-CippCoreRequest {
 
             $HttpTotalStopwatch.Stop()
             $HttpTimings['Total'] = $HttpTotalStopwatch.Elapsed.TotalMilliseconds
-            $HttpTimingsRounded = [ordered]@{}
-            foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
-            Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+            if ($DebugPreference -ne 'SilentlyContinue') {
+                $HttpTimingsRounded = [ordered]@{}
+                foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
+                Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+            }
             return $HttpResponse
         } else {
             $HttpTotalStopwatch.Stop()
             $HttpTimings['Total'] = $HttpTotalStopwatch.Elapsed.TotalMilliseconds
-            $HttpTimingsRounded = [ordered]@{}
-            foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
-            Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+            if ($DebugPreference -ne 'SilentlyContinue') {
+                $HttpTimingsRounded = [ordered]@{}
+                foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
+                Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+            }
             return ([HttpResponseContext]@{
                     StatusCode = [HttpStatusCode]::NotFound
                     Body       = 'Endpoint not found'
@@ -250,9 +298,11 @@ function New-CippCoreRequest {
     } else {
         $HttpTotalStopwatch.Stop()
         $HttpTimings['Total'] = $HttpTotalStopwatch.Elapsed.TotalMilliseconds
-        $HttpTimingsRounded = [ordered]@{}
-        foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
-        Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+        if ($DebugPreference -ne 'SilentlyContinue') {
+            $HttpTimingsRounded = [ordered]@{}
+            foreach ($Key in ($HttpTimings.Keys | Sort-Object)) { $HttpTimingsRounded[$Key] = [math]::Round($HttpTimings[$Key], 2) }
+            Write-Debug "#### HTTP Request Timings #### $($HttpTimingsRounded | ConvertTo-Json -Compress)"
+        }
         return ([HttpResponseContext]@{
                 StatusCode = [HttpStatusCode]::PreconditionFailed
                 Body       = 'Request not processed'

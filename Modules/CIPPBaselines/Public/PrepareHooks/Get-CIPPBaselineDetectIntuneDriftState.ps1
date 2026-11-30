@@ -24,7 +24,7 @@ function Get-CIPPBaselineDetectIntuneDriftState {
     $ManagedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $TemplatesTable = Get-CippTable -tablename 'templates'
     $WorkItems = @(try { Get-CIPPBaselineWorkItems -TenantFilter $TenantFilter } catch { @() })
-    $IntuneWorkItems = @($WorkItems | Where-Object { $_.BaseName -eq 'IntuneTemplate' })
+    $IntuneWorkItems = @($WorkItems.Where({ $_.BaseName -eq 'IntuneTemplate' }))
     $AllTemplateRows = if ($IntuneWorkItems.Count -gt 0) {
         @(Get-CIPPAzDataTableEntity @TemplatesTable -Filter "PartitionKey eq 'IntuneTemplate'")
     } else { @() }
@@ -46,8 +46,15 @@ function Get-CIPPBaselineDetectIntuneDriftState {
     }
     foreach ($WorkItem in $WorkItems) {
         if ($WorkItem.BaseName -eq 'IntuneTemplate') { continue }
-        foreach ($Declared in @((Get-CIPPBaselineDefinition -Name $WorkItem.BaseName).driftManagedNames)) {
-            $Name = if ("$Declared" -match '^%([A-Za-z0-9_]+)%$') { "$(& $Unwrap $WorkItem.Variables.($Matches[1]))" } else { "$Declared" }
+        $Definition = Get-CIPPBaselineDefinition -Name $WorkItem.BaseName
+        foreach ($Declared in @($Definition.driftManagedNames)) {
+            $Name = "$Declared"
+            if ($Name -match '^%([A-Za-z0-9_]+)%$') {
+                # An operator-chosen name; baselines saved before the variable existed fall back to its default.
+                $VariableName = $Matches[1]
+                $Name = "$(& $Unwrap $WorkItem.Variables.$VariableName)"
+                if (-not $Name) { $Name = "$($Definition.variables.$VariableName.default)" }
+            }
             if (-not $Name) { continue }
             $null = $ManagedNames.Add($Name)
             $null = $ManagedNames.Add("$(try { Get-CIPPTextReplacement -TenantFilter $TenantFilter -Text $Name } catch { $Name })")
@@ -77,7 +84,7 @@ function Get-CIPPBaselineDetectIntuneDriftState {
         foreach ($CacheType in $Family.Caches) {
             $CacheMeta = $(try { Get-CIPPDbItem -TenantFilter $TenantFilter -Type $CacheType -CountsOnly } catch { $null })
             if ($null -ne $CacheMeta) { $AnyCollected = $true }
-            $Policies = @($(try { New-CIPPDbRequest -TenantFilter $TenantFilter -Type $CacheType } catch { $null }) | Where-Object { $_ })
+            $Policies = @(@($(try { New-CIPPDbRequest -TenantFilter $TenantFilter -Type $CacheType } catch { $null })).Where({ $_ }))
             if ($Policies.Count -gt 0) { break }
         }
         foreach ($Policy in $Policies) {
@@ -91,13 +98,13 @@ function Get-CIPPBaselineDetectIntuneDriftState {
             # Unmanaged: expected empty (the policy should be covered by a baseline
             # template or removed), current carries the identifying facts - including the
             # Graph resource the delete executor needs if an operator denies it.
-            $Expected | Add-Member -NotePropertyName $Key -NotePropertyValue $null -Force
-            $Current | Add-Member -NotePropertyName $Key -NotePropertyValue ([PSCustomObject]@{
+            $Expected.PSObject.Properties.Remove($Key); $Expected.PSObject.Properties.Add([psnoteproperty]::new($Key, $null))
+            $Current.PSObject.Properties.Remove($Key); $Current.PSObject.Properties.Add([psnoteproperty]::new($Key, ([PSCustomObject]@{
                     policyType = $Family.Label
                     id         = "$($Policy.id)"
                     status     = 'Not covered by any baseline template'
                     resource   = "$Resource"
-                }) -Force
+                })))
         }
     }
 
